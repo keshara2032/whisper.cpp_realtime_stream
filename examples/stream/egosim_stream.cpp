@@ -25,6 +25,8 @@
 #include <unistd.h>
 #endif
 
+static const char * kDefaultTranscriptFifoPath = "/tmp/egosim_transcript.fifo";
+
 // command-line parameters
 struct whisper_params {
     int32_t n_threads  = std::min(4, (int32_t) std::thread::hardware_concurrency());
@@ -53,6 +55,7 @@ struct whisper_params {
     std::string model     = "models/ggml-base.en.bin";
     std::string fname_out;
     std::string fifo_path;
+    std::string text_fifo_path = kDefaultTranscriptFifoPath;
 };
 
 void whisper_print_usage(int argc, char ** argv, const whisper_params & params);
@@ -83,6 +86,7 @@ static bool whisper_params_parse(int argc, char ** argv, whisper_params & params
         else if (arg == "-m"    || arg == "--model")         { params.model         = argv[++i]; }
         else if (arg == "-f"    || arg == "--file")          { params.fname_out     = argv[++i]; }
         else if (                  arg == "--fifo")          { params.fifo_path     = argv[++i]; }
+        else if (                  arg == "--text-fifo")     { params.text_fifo_path= argv[++i]; }
         else if (arg == "-tdrz" || arg == "--tinydiarize")   { params.tinydiarize   = true; }
         else if (arg == "-sa"   || arg == "--save-audio")    { params.save_audio    = true; }
         else if (arg == "-ng"   || arg == "--no-gpu")        { params.use_gpu       = false; }
@@ -123,6 +127,8 @@ void whisper_print_usage(int /*argc*/, char ** argv, const whisper_params & para
     fprintf(stderr, "  -m FNAME, --model FNAME   [%-7s] model path\n",                                     params.model.c_str());
     fprintf(stderr, "  -f FNAME, --file FNAME    [%-7s] text output file name\n",                          params.fname_out.c_str());
     fprintf(stderr, "            --fifo PATH    [%-7s] read 16-bit PCM audio from FIFO pipe\n",           params.fifo_path.empty() ? "none" : params.fifo_path.c_str());
+    fprintf(stderr, "            --text-fifo PATH [%-7s] write transcripts to FIFO (default %s)\n",
+            params.text_fifo_path.empty() ? "none" : params.text_fifo_path.c_str(), kDefaultTranscriptFifoPath);
     fprintf(stderr, "  -tdrz,    --tinydiarize   [%-7s] enable tinydiarize (requires a tdrz model)\n",     params.tinydiarize ? "true" : "false");
     fprintf(stderr, "  -sa,      --save-audio    [%-7s] save the recorded audio to a file\n",              params.save_audio ? "true" : "false");
     fprintf(stderr, "  -ng,      --no-gpu        [%-7s] disable GPU inference\n",                          params.use_gpu ? "false" : "true");
@@ -154,6 +160,102 @@ static int open_fifo_reader(const std::string & path) {
     }
 
     return fd;
+#endif
+}
+
+static int open_fifo_writer(const std::string & path) {
+#ifdef _WIN32
+    (void) path;
+    fprintf(stderr, "error: FIFO output is supported only on POSIX builds\n");
+    return -1;
+#else
+    struct stat st;
+    if (stat(path.c_str(), &st) == -1) {
+        fprintf(stderr, "error: failed to stat transcript FIFO '%s': %s\n", path.c_str(), strerror(errno));
+        return -1;
+    }
+    if (!S_ISFIFO(st.st_mode)) {
+        fprintf(stderr, "error: transcript path '%s' is not a FIFO\n", path.c_str());
+        return -1;
+    }
+
+    int fd = open(path.c_str(), O_WRONLY | O_NONBLOCK);
+    if (fd == -1) {
+        if (errno != ENXIO) {
+            fprintf(stderr, "error: failed to open transcript FIFO '%s': %s\n", path.c_str(), strerror(errno));
+        }
+    }
+    return fd;
+#endif
+}
+
+static bool fifo_write_text(int & fifo_fd, const std::string & path, const std::string & text) {
+#ifdef _WIN32
+    (void) fifo_fd;
+    (void) path;
+    (void) text;
+    return false;
+#else
+    if (text.empty()) {
+        return true;
+    }
+
+    static bool warned_no_reader = false;
+
+    std::string payload = text;
+    if (payload.back() != '\n') {
+        payload.push_back('\n');
+    }
+
+    while (true) {
+        if (fifo_fd == -1) {
+            int new_fd = open_fifo_writer(path);
+            if (new_fd == -1) {
+                if (errno == ENXIO) {
+                    if (!warned_no_reader) {
+                        fprintf(stderr, "warning: waiting for reader on transcript FIFO '%s'\n", path.c_str());
+                        warned_no_reader = true;
+                    }
+                    return true;
+                }
+
+                return false;
+            }
+
+            fifo_fd = new_fd;
+            warned_no_reader = false;
+        }
+
+        const char * data = payload.data();
+        size_t remaining = payload.size();
+
+        while (remaining > 0) {
+            ssize_t n = write(fifo_fd, data, remaining);
+            if (n >= 0) {
+                data      += n;
+                remaining -= size_t(n);
+                continue;
+            }
+
+            if (errno == EINTR) {
+                continue;
+            }
+
+            if (errno == EPIPE) {
+                close(fifo_fd);
+                fifo_fd = -1;
+                warned_no_reader = false;
+                break;
+            }
+
+            fprintf(stderr, "error: failed to write transcript FIFO '%s': %s\n", path.c_str(), strerror(errno));
+            return false;
+        }
+
+        if (remaining == 0) {
+            return true;
+        }
+    }
 #endif
 }
 
@@ -234,6 +336,7 @@ int main(int argc, char ** argv) {
 
     const bool use_vad = n_samples_step <= 0; // sliding window mode uses VAD
     const bool use_fifo = !params.fifo_path.empty();
+    const bool use_text_fifo = !params.text_fifo_path.empty();
 
     if (use_fifo && use_vad) {
         fprintf(stderr, "error: FIFO mode requires a positive --step value\n");
@@ -266,6 +369,13 @@ int main(int argc, char ** argv) {
             return 1;
         }
     }
+
+    int text_fifo_fd = -1;
+#ifdef _WIN32
+    if (use_text_fifo) {
+        fprintf(stderr, "warning: transcript FIFO output is not supported on Windows builds\n");
+    }
+#endif
 
     // whisper init
     if (params.language != "auto" && whisper_lang_id(params.language.c_str()) == -1){
@@ -321,6 +431,9 @@ int main(int argc, char ** argv) {
         if (use_fifo) {
             fprintf(stderr, "%s: audio source: FIFO '%s' (16-bit PCM @ %d Hz)\n", __func__, params.fifo_path.c_str(), WHISPER_SAMPLE_RATE);
         }
+        if (use_text_fifo) {
+            fprintf(stderr, "%s: transcripts FIFO: '%s'\n", __func__, params.text_fifo_path.c_str());
+        }
 
         fprintf(stderr, "\n");
     }
@@ -354,6 +467,15 @@ int main(int argc, char ** argv) {
 
     auto t_last  = std::chrono::high_resolution_clock::now();
     const auto t_start = t_last;
+
+    auto emit_transcript = [&](const std::string & line) {
+        if (!use_text_fifo || line.empty()) {
+            return;
+        }
+#ifndef _WIN32
+        fifo_write_text(text_fifo_fd, params.text_fifo_path, line);
+#endif
+    };
 
     // main audio loop
     while (is_running) {
@@ -504,6 +626,9 @@ int main(int argc, char ** argv) {
                         printf("%s", text);
                         fflush(stdout);
 
+                        std::string segment_text = text;
+                        emit_transcript(segment_text);
+
                         if (params.fname_out.length() > 0) {
                             fout << text;
                         }
@@ -521,6 +646,8 @@ int main(int argc, char ** argv) {
 
                         printf("%s", output.c_str());
                         fflush(stdout);
+
+                        emit_transcript(output);
 
                         if (params.fname_out.length() > 0) {
                             fout << output;
@@ -570,6 +697,9 @@ int main(int argc, char ** argv) {
 #ifndef _WIN32
     if (fifo_fd != -1) {
         close(fifo_fd);
+    }
+    if (text_fifo_fd != -1) {
+        close(text_fifo_fd);
     }
 #endif
 

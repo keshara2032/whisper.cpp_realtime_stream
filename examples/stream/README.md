@@ -49,3 +49,30 @@ cmake --build build --config Release
 ## Web version
 
 This tool can also run in the browser: [examples/stream.wasm](/examples/stream.wasm)
+
+## FIFO-based streaming (egosim_stream)
+
+For scenarios where audio and transcripts are exchanged through named pipes:
+
+1. Create the pipes (once per boot/session):
+   ```bash
+   mkfifo /tmp/whisper.pcm /tmp/egosim_transcript.fifo
+   ```
+2. Start the microphone feeder (writes raw PCM to the audio FIFO):
+   ```bash
+   python examples/stream/fifo_mic_writer.py --fifo /tmp/whisper.pcm
+   ```
+3. Launch the Whisper loop that reads audio FIFO and writes transcripts to the other FIFO:
+   ```bash
+   ./build/bin/egosim_stream \
+     --model models/ggml-base.en.bin \
+     --fifo /tmp/whisper.pcm \
+     --text-fifo /tmp/egosim_transcript.fifo \
+     --step 1500
+   ```
+4. (Optional) Watch transcripts in real time via the helper script:
+   ```bash
+   python examples/stream/fifo_transcript_reader.py /tmp/egosim_transcript.fifo --timestamp
+   ```
+
+Order matters: the reader can attach at any time, but the microphone writer should be running before `egosim_stream` starts consuming audio. Use matching FIFO paths if you customize them via flags or by editing `egosim_stream.cpp`.
