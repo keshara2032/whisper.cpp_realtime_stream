@@ -8,11 +8,14 @@
 #include "whisper.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -259,37 +262,71 @@ static bool fifo_write_text(int & fifo_fd, const std::string & path, const std::
 #endif
 }
 
-static bool fifo_read_samples(int & fifo_fd, const std::string & path, size_t samples_to_read, std::vector<float> & dst) {
-#ifdef _WIN32
-    (void) fifo_fd;
-    (void) path;
-    (void) samples_to_read;
-    (void) dst;
-    fprintf(stderr, "error: FIFO input is supported only on POSIX builds\n");
-    return false;
-#else
-    if (samples_to_read == 0) {
-        dst.clear();
-        return true;
-    }
+// ---------------------------------------------------------------------------
+// FIFO audio input, drained continuously on a background thread.
+//
+// Previously the main loop read the FIFO only between whisper_full() calls.
+// While inference ran, nobody drained the pipe; once the kernel buffer filled
+// (64 KB = ~2 s of 16 kHz s16 audio) the *writer* blocked. In the EMS pipeline
+// that writer shares an event loop with live WebRTC video, so video froze too.
+//
+// Now a reader thread copies samples into a bounded in-memory buffer as they
+// arrive, and the main loop pops exactly n_samples_step samples per iteration,
+// as before. If whisper falls behind by more than the buffer capacity, the
+// oldest audio is dropped (and reported) instead of back-pressuring the writer.
+// ---------------------------------------------------------------------------
+#ifndef _WIN32
+struct FifoAudioBuffer {
+    std::mutex              mtx;
+    std::condition_variable cv;
+    std::deque<int16_t>     samples;
+    size_t                  max_samples = 0;
+    size_t                  dropped     = 0;    // samples dropped since last report
+    bool                    failed      = false;
+};
 
-    std::vector<int16_t> pcm16(samples_to_read, 0);
-    uint8_t * buffer = reinterpret_cast<uint8_t *>(pcm16.data());
-    const size_t bytes_target = samples_to_read * sizeof(int16_t);
-    size_t total_bytes = 0;
+static void fifo_reader_thread(std::shared_ptr<FifoAudioBuffer> buf, int fd, std::string path) {
+    std::vector<uint8_t> chunk(8192);
+    bool    have_odd = false; // a sample split across two read() calls
+    uint8_t odd_byte = 0;
 
-    while (total_bytes < bytes_target) {
-        ssize_t n = read(fifo_fd, buffer + total_bytes, bytes_target - total_bytes);
+    while (true) {
+        const ssize_t n = read(fd, chunk.data(), chunk.size());
         if (n > 0) {
-            total_bytes += size_t(n);
+            std::lock_guard<std::mutex> lock(buf->mtx);
+            size_t i = 0;
+            if (have_odd) {
+                const uint8_t b[2] = { odd_byte, chunk[0] };
+                int16_t s;
+                memcpy(&s, b, sizeof(s));
+                buf->samples.push_back(s);
+                have_odd = false;
+                i = 1;
+            }
+            for (; i + 1 < size_t(n); i += 2) {
+                int16_t s;
+                memcpy(&s, &chunk[i], sizeof(s));
+                buf->samples.push_back(s);
+            }
+            if (i < size_t(n)) {
+                odd_byte = chunk[i];
+                have_odd = true;
+            }
+            while (buf->samples.size() > buf->max_samples) {
+                buf->samples.pop_front();
+                buf->dropped++;
+            }
+            buf->cv.notify_one();
             continue;
         }
 
         if (n == 0) {
-            close(fifo_fd);
-            fifo_fd = open_fifo_reader(path);
-            if (fifo_fd == -1) {
-                return false;
+            // Writer closed (e.g. stream restarted): wait for the next writer.
+            close(fd);
+            have_odd = false;
+            fd = open_fifo_reader(path);
+            if (fd == -1) {
+                break;
             }
             continue;
         }
@@ -298,24 +335,44 @@ static bool fifo_read_samples(int & fifo_fd, const std::string & path, size_t sa
             continue;
         }
 
-        if (errno == EAGAIN) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            continue;
-        }
-
         fprintf(stderr, "error: failed to read from FIFO '%s': %s\n", path.c_str(), strerror(errno));
+        break;
+    }
+
+    if (fd != -1) {
+        close(fd);
+    }
+    {
+        std::lock_guard<std::mutex> lock(buf->mtx);
+        buf->failed = true;
+    }
+    buf->cv.notify_all();
+}
+
+// Blocks until `samples_to_read` samples are buffered; false if the reader died.
+static bool fifo_buffer_pop(FifoAudioBuffer & buf, size_t samples_to_read, std::vector<float> & dst) {
+    std::unique_lock<std::mutex> lock(buf.mtx);
+    buf.cv.wait(lock, [&] { return buf.samples.size() >= samples_to_read || buf.failed; });
+    if (buf.samples.size() < samples_to_read) {
         return false;
+    }
+
+    if (buf.dropped > 0) {
+        fprintf(stderr, "\nWARNING: transcription fell behind; dropped %.1f s of oldest FIFO audio\n\n",
+                float(buf.dropped)/WHISPER_SAMPLE_RATE);
+        buf.dropped = 0;
     }
 
     dst.resize(samples_to_read);
     constexpr float scale = 1.0f/32768.0f;
-    for (size_t i = 0; i < samples_to_read; ++i) {
-        dst[i] = pcm16[i]*scale;
+    auto it = buf.samples.begin();
+    for (size_t i = 0; i < samples_to_read; ++i, ++it) {
+        dst[i] = (*it)*scale;
     }
-
+    buf.samples.erase(buf.samples.begin(), it);
     return true;
-#endif
 }
+#endif
 
 int main(int argc, char ** argv) {
     ggml_backend_load_all();
@@ -363,11 +420,24 @@ int main(int argc, char ** argv) {
     }
 
     int fifo_fd = -1;
+#ifndef _WIN32
+    auto fifo_buffer = std::make_shared<FifoAudioBuffer>();
+#endif
     if (use_fifo) {
+#ifdef _WIN32
+        fprintf(stderr, "error: FIFO input is supported only on POSIX builds\n");
+        return 1;
+#else
         fifo_fd = open_fifo_reader(params.fifo_path);
         if (fifo_fd == -1) {
             return 1;
         }
+        // Buffer up to 30 s (and at least 2 full windows) of audio while whisper_full() runs.
+        fifo_buffer->max_samples = std::max(n_samples_30s, 2*(n_samples_len + n_samples_step));
+        // The reader thread owns the fd from here on (it reopens it on writer restarts).
+        std::thread(fifo_reader_thread, fifo_buffer, fifo_fd, params.fifo_path).detach();
+        fifo_fd = -1;
+#endif
     }
 
     int text_fifo_fd = -1;
@@ -493,7 +563,11 @@ int main(int argc, char ** argv) {
 
         if (!use_vad) {
             if (use_fifo) {
-                if (!fifo_read_samples(fifo_fd, params.fifo_path, n_samples_step, pcmf32_new)) {
+#ifndef _WIN32
+                if (!fifo_buffer_pop(*fifo_buffer, n_samples_step, pcmf32_new)) {
+#else
+                if (true) {
+#endif
                     fprintf(stderr, "%s: failed to read audio from FIFO\n", __func__);
                     break;
                 }
